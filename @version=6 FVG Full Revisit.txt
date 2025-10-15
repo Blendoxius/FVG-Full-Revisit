@@ -1,0 +1,150 @@
+//@version=6
+indicator("FVG Boxes — full revisit = both extremes touched (v1.4)", overlay=true, max_boxes_count=5000, max_labels_count=500)
+
+// ========== Inputs ==========
+showBull        = input.bool(true,  "Bullish FVGs anzeigen")
+showBear        = input.bool(true,  "Bearish FVGs anzeigen")
+confirmOnClose  = input.bool(true,  "Hits nur bei Bar-Schluss zählen?")
+
+// aktive Farben
+bullColor       = input.color(color.new(color.teal, 82), "Aktiv: Bullish-Farbe")
+bearColor       = input.color(color.new(color.red,  82), "Aktiv: Bearish-Farbe")
+// gefüllt (separat für bull/bear)
+filledBullColor = input.color(color.new(color.teal, 92), "Gefüllt: Bullish-Farbe")
+filledBearColor = input.color(color.new(color.red,  92), "Gefüllt: Bearish-Farbe")
+
+borderColor     = input.color(color.new(color.white, 0), "Rahmenfarbe")
+borderWidth     = input.int(1, "Rahmenbreite", minval=0, maxval=3)
+
+// Optional: Speicher begrenzen (aus = volle Historie)
+useHousekeeping = input.bool(false, "Housekeeping aktivieren (alte gefüllte Boxen entfernen)?")
+maxBoxesKeep    = input.int(4000,   "Max. Kästen, wenn Housekeeping aktiv", 100, 5000)
+
+// ========== Storage ==========
+var box[]   fvgBoxes   = array.new_box()
+var float[] topArr     = array.new_float()
+var float[] botArr     = array.new_float()
+var bool[]  bullArr    = array.new_bool()
+var bool[]  activeArr  = array.new_bool()   // true = aktiv (nicht voll revisited)
+var int[]   formedAt   = array.new_int()    // Entstehungsbar (rechte Kante initial)
+var int[]   filledAt   = array.new_int()    // Freeze-Bar (na bis dahin)
+var bool[]  topHitArr  = array.new_bool()   // ob Top mind. einmal berührt wurde
+var bool[]  botHitArr  = array.new_bool()   // ob Bottom mind. einmal berührt wurde
+
+// ========== Helpers ==========
+f_apply_visible(_b, _bg, _visible) =>
+    if not na(_b)
+        box.set_bgcolor(_b, _visible ? _bg : color.new(_bg, 100))
+        box.set_border_color(_b, _visible ? borderColor : color.new(borderColor, 100))
+        box.set_border_width(_b, _visible ? borderWidth : 0)
+
+f_color(isBull, isActive) =>
+    isActive ? (isBull ? bullColor : bearColor) : (isBull ? filledBullColor : filledBearColor)
+
+// ========== Erkennung (immer) – klassische 3-Kerzen-FVG ==========
+have3   = bar_index >= 2
+bullGap = have3 and (low > high[2])   // Up-gap
+bearGap = have3 and (high < low[2])   // Down-gap
+
+// Erzeuge Boxen (linke Kante = Formkerze = bar_index-1)
+newBox = false
+if bullGap
+    rawTop = low
+    rawBot = high[2]
+    top = math.max(rawTop, rawBot)
+    bot = math.min(rawTop, rawBot)
+    if top > bot
+        b = box.new(bar_index - 1, top, bar_index, bot, bgcolor=bullColor, border_color=borderColor, border_width=borderWidth)
+        array.push(fvgBoxes, b), array.push(topArr, top), array.push(botArr, bot)
+        array.push(bullArr, true), array.push(activeArr, true)
+        array.push(formedAt, bar_index), array.push(filledAt, na)
+        array.push(topHitArr, false), array.push(botHitArr, false)
+        newBox := true
+
+if bearGap
+    // bearish korrekt: top = low[2], bottom = high
+    rawTop = low[2]
+    rawBot = high
+    top = math.max(rawTop, rawBot)
+    bot = math.min(rawTop, rawBot)
+    if top > bot
+        b = box.new(bar_index - 1, top, bar_index, bot, bgcolor=bearColor, border_color=borderColor, border_width=borderWidth)
+        array.push(fvgBoxes, b), array.push(topArr, top), array.push(botArr, bot)
+        array.push(bullArr, false), array.push(activeArr, true)
+        array.push(formedAt, bar_index), array.push(filledAt, na)
+        array.push(topHitArr, false), array.push(botHitArr, false)
+        newBox := true
+
+// ========== Pflege / Extend / Freeze ==========
+n = math.min(array.size(fvgBoxes), array.size(topArr), array.size(botArr), array.size(bullArr), array.size(activeArr), array.size(formedAt), array.size(filledAt), array.size(topHitArr), array.size(botHitArr))
+if n > 0
+    for i = 0 to n - 1
+        b = array.get(fvgBoxes, i)
+        if na(b)
+            continue
+
+        tp     = array.get(topArr,     i)
+        bt     = array.get(botArr,     i)
+        isBull = array.get(bullArr,    i)
+        act    = array.get(activeArr,  i)
+        born   = array.get(formedAt,   i)
+        fa     = array.get(filledAt,   i)
+        topHit = array.get(topHitArr,  i)
+        botHit = array.get(botHitArr,  i)
+
+        // Standard-Rahmen
+        box.set_border_color(b, borderColor)
+        box.set_border_width(b, borderWidth)
+
+        if act
+            // 1) live verlängern
+            box.set_right(b, bar_index)
+            // 2) Hits zählen (niemals im Entstehungsbar; optional erst bei Bar-Schluss)
+            eligible  = bar_index > born
+            confirmed = confirmOnClose ? barstate.isconfirmed : true
+            if eligible and confirmed
+                // Wick-Hits auf aktueller Kerze
+                if not topHit and high >= tp
+                    topHit := true
+                    array.set(topHitArr, i, true)
+                if not botHit and low <= bt
+                    botHit := true
+                    array.set(botHitArr, i, true)
+
+                // 3) Freeze, sobald BEIDE Kanten mind. einmal berührt wurden
+                if topHit and botHit
+                    array.set(activeArr, i, false)
+                    array.set(filledAt,  i, bar_index)
+                    box.set_right(b, bar_index)
+        else
+            // gefroren → rechte Kante fixieren
+            freezeBar = na(fa) ? bar_index : fa
+            if na(fa)
+                array.set(filledAt, i, freezeBar)
+            box.set_right(b, freezeBar)
+
+        // Farbe & Sichtbarkeit anwenden
+        col = f_color(isBull, act)
+        wantVisible = (isBull and showBull) or ((not isBull) and showBear)
+        f_apply_visible(b, col, wantVisible)
+
+// ========== Optionales Housekeeping ==========
+if useHousekeeping and array.size(fvgBoxes) > maxBoxesKeep
+    idx = 0
+    while array.size(fvgBoxes) > maxBoxesKeep and idx < array.size(fvgBoxes)
+        bDel  = array.get(fvgBoxes, idx)
+        isAct = array.get(activeArr, idx)
+        if not isAct
+            if not na(bDel)
+                box.delete(bDel)
+            array.remove(fvgBoxes, idx)
+            array.remove(topArr,    idx)
+            array.remove(botArr,    idx)
+            array.remove(bullArr,   idx)
+            array.remove(activeArr, idx)
+            array.remove(formedAt,  idx)
+            array.remove(filledAt,  idx)
+            array.remove(topHitArr, idx)
+            array.remove(botHitArr, idx)
+        else
+            idx += 1
